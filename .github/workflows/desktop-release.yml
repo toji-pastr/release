@@ -341,7 +341,10 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: desktop-extension-${{ needs.prepare.outputs.build_channel }}
-          path: source/apps/vscode-extension/snippets-plus-*.zip
+          path: |
+            source/apps/vscode-extension/snippets-plus-*.zip
+            source/apps/vscode-extension/install-snippets-plus.sh
+            source/apps/vscode-extension/install-snippets-plus.ps1
           if-no-files-found: error
 
   publish-production:
@@ -403,6 +406,9 @@ jobs:
           if [[ ! -f desktop/release/snippets-plus-installer.zip ]]; then
             echo "::warning::No snippets-plus-installer.zip: this source predates the extension installer."
           fi
+          if [[ ! -f desktop/release/install-snippets-plus.sh ]]; then
+            echo "::warning::No install-snippets-plus.sh: this release will not serve the one-line installer."
+          fi
 
       - name: Build manifest
         env:
@@ -440,7 +446,9 @@ jobs:
             --include "*.blockmap" \
             --include "latest*.yml" \
             --include "checksums.txt" \
-            --include "manifest.json"
+            --include "manifest.json" \
+            --include "install-snippets-plus.sh" \
+            --include "install-snippets-plus.ps1"
 
           # latest/ is overwritten in place, so it must not be edge-cached for
           # hours: the v1.1.7 publish served the v1.1.6 dmg from Cloudflare's
@@ -457,7 +465,9 @@ jobs:
             --include "*.blockmap" \
             --include "latest*.yml" \
             --include "checksums.txt" \
-            --include "manifest.json"
+            --include "manifest.json" \
+            --include "install-snippets-plus.sh" \
+            --include "install-snippets-plus.ps1"
 
           aws s3 cp desktop/release/manifest.json "s3://${R2_BUCKET}/manifest.json" \
             --endpoint-url "${R2_ENDPOINT_URL}" \
