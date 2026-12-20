@@ -35,6 +35,16 @@ async function main() {
     await fs.copyFile(sourcePath, targetPath);
   }
 
+  // The VS Code companion rides along: the site serves it under one name.
+  for (const entry of entries) {
+    if (/^snippets-plus-.*\.zip$/.test(entry)) {
+      await fs.copyFile(
+        path.join(absoluteReleaseDir, entry),
+        path.join(absoluteReleaseDir, "snippets-plus-installer.zip"),
+      );
+    }
+  }
+
   const allowedFiles = new Set([
     "Activity-Monitor-Setup.exe",
     "Activity-Monitor-arm64.dmg",
