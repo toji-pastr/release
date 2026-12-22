@@ -372,7 +372,7 @@ jobs:
           path: desktop/release
           merge-multiple: true
 
-      - name: Create stable download aliases
+      - name: Check installers and alias the extension
         run: node scripts/alias-release.mjs desktop/release
 
       - name: Merge mac update info
@@ -386,22 +386,28 @@ jobs:
         run: |
           set -euo pipefail
           ls -la desktop/release
-          test -f desktop/release/Activity-Monitor-Setup.exe
-          test -f desktop/release/Activity-Monitor-arm64.dmg
-          test -f desktop/release/Activity-Monitor-x64.dmg
           test -f desktop/release/checksums.txt
           # Self-update feed (sources from 1.2.1 on). An older source ref has
-          # none, which only means its build cannot be updated to.
+          # none, which only means its build cannot be updated to. Every file a
+          # feed names has to be published beside it.
+          check_feed() {
+            local feed="desktop/release/$1" name
+            if [[ ! -f "$feed" ]]; then
+              echo "::warning::No $1: this release will not reach installed $2 apps by self-update."
+              return
+            fi
+            while read -r name; do
+              echo "$1 names $name"
+              test -f "desktop/release/$name"
+            done < <(sed -nE 's/^ +(- )?url: +//p' "$feed")
+          }
+          check_feed latest-mac.yml mac
+          check_feed latest.yml Windows
           if [[ -f desktop/release/latest-mac.yml ]]; then
-            test -f desktop/release/Activity-Monitor-arm64.zip
-            test -f desktop/release/Activity-Monitor-x64.zip
-          else
-            echo "::warning::No latest-mac.yml: this release will not reach installed mac apps by self-update."
+            ls desktop/release/*arm64.zip desktop/release/*x64.zip
           fi
           if [[ -f desktop/release/latest.yml ]]; then
-            test -f desktop/release/Activity-Monitor-Setup.exe.blockmap
-          else
-            echo "::warning::No latest.yml: this release will not reach installed Windows apps by self-update."
+            ls desktop/release/*[Ss]etup.exe.blockmap
           fi
           if [[ ! -f desktop/release/snippets-plus-installer.zip ]]; then
             echo "::warning::No snippets-plus-installer.zip: this source predates the extension installer."
@@ -454,6 +460,21 @@ jobs:
           # hours: the v1.1.7 publish served the v1.1.6 dmg from Cloudflare's
           # cache (max-age=14400) for the rest of the TTL. Versioned prefixes
           # are immutable and may keep the default.
+          #
+          # Two passes. The first puts the builds up before the feeds that name
+          # them. The second adds the rest and removes the previous version's
+          # builds, whose names carry its version. It leaves the fixed names
+          # used before that (Activity-Monitor-*) alone: old links still point
+          # there.
+          aws s3 sync desktop/release "s3://${R2_BUCKET}/latest/" \
+            --endpoint-url "${R2_ENDPOINT_URL}" \
+            --cache-control "public, max-age=120" \
+            --exclude "*" \
+            --include "*.dmg" \
+            --include "*.exe" \
+            --include "*.zip" \
+            --include "*.blockmap"
+
           aws s3 sync desktop/release "s3://${R2_BUCKET}/latest/" \
             --endpoint-url "${R2_ENDPOINT_URL}" \
             --delete \
@@ -467,7 +488,8 @@ jobs:
             --include "checksums.txt" \
             --include "manifest.json" \
             --include "install-snippets-plus.sh" \
-            --include "install-snippets-plus.ps1"
+            --include "install-snippets-plus.ps1" \
+            --exclude "Activity-Monitor-*"
 
           aws s3 cp desktop/release/manifest.json "s3://${R2_BUCKET}/manifest.json" \
             --endpoint-url "${R2_ENDPOINT_URL}" \
