@@ -506,3 +506,43 @@ jobs:
         run: |
           set -euo pipefail
           node scripts/prune-release-prefixes.mjs desktop/release/manifest.json
+
+  # Shows the result on the source commit, which waits as "Desktop build:
+  # pending" from the moment the build was asked for. Also runs when a part
+  # failed or a newer build replaced this one.
+  report:
+    runs-on: ubuntu-latest
+    needs:
+      - prepare
+      - build-mac
+      - build-win
+      - build-extension
+      - publish-production
+    if: always() && github.event_name == 'repository_dispatch'
+    # Not prepare's output: this also has to report that prepare failed.
+    environment: ${{ github.event.action == 'build-desktop-release' && 'production' || 'staging' }}
+
+    steps:
+      - name: Report the result on the source commit
+        env:
+          GH_TOKEN: ${{ secrets.SOURCE_REPO_TOKEN }}
+          REPOSITORY: ${{ secrets.CONTROL_SOURCE_REPOSITORY }}
+          SOURCE_REF: ${{ github.event.client_payload.source_ref }}
+          NEEDS: ${{ toJSON(needs) }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          failed="$(jq -r '[to_entries[] | select(.value.result == "failure") | .key] | join(", ")' <<< "$NEEDS")"
+          cancelled="$(jq -r '[to_entries[] | select(.value.result == "cancelled") | .key] | join(", ")' <<< "$NEEDS")"
+          if [[ -n "$failed" ]]; then
+            state=failure; description="Failed: ${failed}"
+          elif [[ -n "$cancelled" ]]; then
+            state=error; description="Cancelled, or replaced by a newer build"
+          else
+            state=success; description="Built for Mac and Windows"
+          fi
+          sha="$(gh api "repos/${REPOSITORY}/commits/${SOURCE_REF}" --jq .sha)"
+          gh api "repos/${REPOSITORY}/statuses/${sha}" \
+            -f state="$state" -f context="Desktop build" \
+            -f description="$description" -f target_url="$RUN_URL" > /dev/null
+          echo "Reported ${state}: ${description}"
