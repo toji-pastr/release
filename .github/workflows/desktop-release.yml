@@ -15,6 +15,10 @@ on:
         options:
           - staging
           - production
+      reuse_runs:
+        description: "Production only: publish the finished builds of these run ids instead of building"
+        required: false
+        default: ""
   repository_dispatch:
     types:
       - build-desktop-staging
@@ -73,6 +77,7 @@ jobs:
   build-mac:
     runs-on: ${{ matrix.os }}
     needs: prepare
+    if: ${{ !inputs.reuse_runs }}
     environment: ${{ needs.prepare.outputs.build_channel }}
     env:
       DEVELOPER_DIR: /Applications/Xcode_26.2.app/Contents/Developer
@@ -225,6 +230,7 @@ jobs:
   build-win:
     runs-on: windows-latest
     needs: prepare
+    if: ${{ !inputs.reuse_runs }}
     environment: ${{ needs.prepare.outputs.build_channel }}
 
     steps:
@@ -302,6 +308,7 @@ jobs:
   build-extension:
     runs-on: ubuntu-latest
     needs: prepare
+    if: ${{ !inputs.reuse_runs }}
     environment: ${{ needs.prepare.outputs.build_channel }}
     steps:
       - name: Checkout private source
@@ -350,8 +357,15 @@ jobs:
       - prepare
       - build-mac
       - build-win
-    if: needs.prepare.outputs.build_channel == 'production'
+    # With reuse_runs the build jobs are skipped, which would skip this one too.
+    if: >-
+      ${{ !cancelled() && needs.prepare.result == 'success'
+      && needs.prepare.outputs.build_channel == 'production'
+      && (inputs.reuse_runs || (needs.build-mac.result == 'success' && needs.build-win.result == 'success')) }}
     environment: production
+    permissions:
+      contents: read
+      actions: read
 
     steps:
       - name: Checkout public release repo
@@ -362,7 +376,34 @@ jobs:
         with:
           node-version: 24
 
+      # GitHub can run out of Mac runners for hours, so the builds of one tag
+      # may finish in different runs (1.3.14 on 2026-12-23). For each build the
+      # first run listed that has it wins.
+      - name: Download the builds of earlier runs
+        if: ${{ inputs.reuse_runs }}
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REUSE_RUNS: ${{ inputs.reuse_runs }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$REUSE_RUNS" =~ ^[0-9]+(\ [0-9]+)*$ ]]; then
+            echo "reuse_runs takes run ids separated by single spaces." >&2
+            exit 1
+          fi
+          for name in desktop-mac-production-arm64 desktop-mac-production-x64 desktop-win-production desktop-extension-production; do
+            for run in $REUSE_RUNS; do
+              if gh run download "$run" -R "$GITHUB_REPOSITORY" -n "$name" -D desktop/release; then
+                echo "$name from run $run"
+                continue 2
+              fi
+            done
+            echo "None of these runs has $name: $REUSE_RUNS" >&2
+            exit 1
+          done
+
       - name: Download build artifacts
+        if: ${{ !inputs.reuse_runs }}
         uses: actions/download-artifact@v8
         with:
           pattern: desktop-*
@@ -371,6 +412,20 @@ jobs:
 
       - name: Check installers and alias the extension
         run: node scripts/alias-release.mjs desktop/release
+
+      # Builds of earlier runs are only as right as the ids someone typed.
+      - name: Check the builds are this version
+        if: ${{ inputs.reuse_runs }}
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ needs.prepare.outputs.release_tag }}
+        run: |
+          set -euo pipefail
+          for feed in latest-mac-arm64.yml latest-mac-x64.yml latest.yml; do
+            version="$(sed -nE 's/^version: *//p' "desktop/release/$feed")"
+            echo "$feed: $version"
+            [[ "v$version" == "$RELEASE_TAG" ]]
+          done
 
       - name: Merge mac update info
         run: node scripts/merge-mac-update-info.mjs desktop/release
