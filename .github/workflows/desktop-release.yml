@@ -78,25 +78,22 @@ jobs:
       DEVELOPER_DIR: /Applications/Xcode_26.2.app/Contents/Developer
     strategy:
       fail-fast: false
-      # One at a time. A queued job is cancelled if no runner takes it within
-      # about 15 minutes, and when GitHub is short of macOS runners the second
-      # build waits for the first one's runner: on 2026-11-23 three release
-      # builds in a row lost their second mac job that way. Costs about ten
-      # minutes a release; drop it if both jobs reliably start together again.
-      max-parallel: 1
       matrix:
-        # Both architectures build on Apple Silicon runners: the Intel runner
-        # took 12 minutes against 7, and nothing here needs an Intel host.
-        # dist:mac passes --arm64/--x64 to electron-builder (from source
-        # a2328755; before it the builder followed the host), the native
-        # helpers are compiled for both by explicit Swift target triples, and
-        # no native Node addon is packaged. The binary check below fails a
-        # build whose executable is not the matrix's architecture.
+        # One architecture per runner pool. A queued job is cancelled if no
+        # runner takes it within about 15 minutes, and GitHub is often short of
+        # Apple Silicon runners: with both builds on macos-15, the second lost
+        # its place in every finished run on 2026-12-23. The Intel runner is
+        # slower (about 12 minutes against 7) but queues separately.
+        # Either host can build either architecture: dist:mac passes
+        # --arm64/--x64 to electron-builder (from source a2328755), the native
+        # helpers are compiled for both by explicit Swift targets, and no
+        # native Node addon is packaged. The binary check below fails a build
+        # whose executable is not the matrix's architecture.
         include:
           - os: macos-15
             arch: arm64
             binary_arch: arm64
-          - os: macos-15
+          - os: macos-15-intel
             arch: x64
             binary_arch: x86_64
 
