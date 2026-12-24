@@ -3,11 +3,12 @@ import path from "node:path";
 import { pathToFileURL } from "node:url";
 
 /**
- * Each mac build job (arm64, x64) writes its own latest-mac.yml, renamed to
- * latest-mac-<arch>.yml before upload so the two do not overwrite each other.
- * electron-updater reads one latest-mac.yml and picks the zip for its own
- * arch by name ("arm64" in the file name), so this merges the two file lists
- * into that one file.
+ * Each mac build job (arm64, x64) writes the same update list, stable-mac.yml
+ * (latest-mac.yml from sources up to 1.3.14), renamed to
+ * stable-mac-<arch>.yml before upload so the two do not overwrite each other.
+ * electron-updater reads one list and picks the zip for its own arch by name
+ * ("arm64" in the file name), so this merges the two file lists into that one
+ * file, under the name the source gave it.
  *
  * No per-arch files (a source ref from before self-update): nothing to do.
  * Exactly one: an arch is missing, which must not publish a feed that would
@@ -64,26 +65,31 @@ export function serializeUpdateInfo(info) {
   return `${lines.join("\n")}\n`;
 }
 
+/** stable-mac-arm64.yml: the list's own name, then the arch. */
+const PER_ARCH = /^(\w+-mac)-(?:arm64|x64)\.yml$/;
+
 async function main(releaseDir) {
   if (!releaseDir) {
     throw new Error("Usage: node scripts/merge-mac-update-info.mjs <releaseDir>");
   }
   const dir = path.resolve(releaseDir);
-  const perArch = (await fs.readdir(dir)).filter((name) => /^latest-mac-[\w-]+\.yml$/.test(name)).sort();
+  const perArch = (await fs.readdir(dir)).filter((name) => PER_ARCH.test(name)).sort();
   if (perArch.length === 0) {
     console.log("No per-arch mac update info; nothing to merge.");
     return;
   }
-  if (perArch.length !== 2) {
-    throw new Error(`Expected update info from both mac builds, found: ${perArch.join(", ")}`);
+  const lists = new Set(perArch.map((name) => name.replace(PER_ARCH, "$1.yml")));
+  if (perArch.length !== 2 || lists.size !== 1) {
+    throw new Error(`Expected the same update list from both mac builds, found: ${perArch.join(", ")}`);
   }
+  const [list] = lists;
   const infos = await Promise.all(
     perArch.map(async (name) => parseUpdateInfo(await fs.readFile(path.join(dir, name), "utf8")))
   );
   const merged = mergeUpdateInfo(infos);
-  await fs.writeFile(path.join(dir, "latest-mac.yml"), serializeUpdateInfo(merged));
+  await fs.writeFile(path.join(dir, list), serializeUpdateInfo(merged));
   await Promise.all(perArch.map((name) => fs.rm(path.join(dir, name))));
-  console.log(`Merged ${perArch.join(" + ")} into latest-mac.yml (${merged.files.length} files, ${merged.version}).`);
+  console.log(`Merged ${perArch.join(" + ")} into ${list} (${merged.files.length} files, ${merged.version}).`);
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {

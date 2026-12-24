@@ -111,6 +111,12 @@ jobs:
           ref: ${{ needs.prepare.outputs.source_ref }}
           path: source
 
+      # For the scripts here. In its own folder: the source is beside it.
+      - name: Checkout public release repo
+        uses: actions/checkout@v6
+        with:
+          path: release-repo
+
       - name: Setup pnpm
         uses: pnpm/action-setup@v6
         with:
@@ -205,16 +211,25 @@ jobs:
             exit 1
           fi
 
-      # Both mac jobs write latest-mac.yml (the self-update feed); the publish
-      # job merges the two, so each is renamed for its arch first.
+      # A build that installed apps would refuse must not go out as their update.
+      - name: Check that installed apps accept this one
+        if: ${{ needs.prepare.outputs.build_channel == 'production' }}
+        env:
+          DOWNLOAD_PUBLIC_BASE_URL: ${{ secrets.DOWNLOAD_PUBLIC_BASE_URL }}
+        run: release-repo/scripts/check-mac-update-accepted.sh source/apps/desktop/release "${{ matrix.arch }}"
+
+      # Both mac jobs write the same update list (stable-mac.yml, or
+      # latest-mac.yml from sources up to 1.3.14); the publish job merges the
+      # two, so each is renamed for its arch first.
       - name: Name mac update info per arch
         shell: bash
         run: |
           set -euo pipefail
-          info=source/apps/desktop/release/latest-mac.yml
-          if [[ -f "$info" ]]; then
-            mv "$info" "source/apps/desktop/release/latest-mac-${{ matrix.arch }}.yml"
-          fi
+          for info in source/apps/desktop/release/*-mac.yml; do
+            if [[ -f "$info" ]]; then
+              mv "$info" "${info%.yml}-${{ matrix.arch }}.yml"
+            fi
+          done
 
       - name: Upload mac artifacts
         uses: actions/upload-artifact@v7
@@ -224,7 +239,7 @@ jobs:
             source/apps/desktop/release/*.dmg
             source/apps/desktop/release/*.zip
             source/apps/desktop/release/*.zip.blockmap
-            source/apps/desktop/release/latest-mac-*.yml
+            source/apps/desktop/release/*-mac-*.yml
           if-no-files-found: error
 
   build-win:
@@ -421,8 +436,8 @@ jobs:
           RELEASE_TAG: ${{ needs.prepare.outputs.release_tag }}
         run: |
           set -euo pipefail
-          for feed in latest-mac-arm64.yml latest-mac-x64.yml latest.yml; do
-            version="$(sed -nE 's/^version: *//p' "desktop/release/$feed")"
+          for feed in desktop/release/*-mac-arm64.yml desktop/release/*-mac-x64.yml desktop/release/latest.yml; do
+            version="$(sed -nE 's/^version: *//p' "$feed")"
             echo "$feed: $version"
             [[ "v$version" == "$RELEASE_TAG" ]]
           done
@@ -445,7 +460,7 @@ jobs:
           check_feed() {
             local feed="desktop/release/$1" name
             if [[ ! -f "$feed" ]]; then
-              echo "::warning::No $1: this release will not reach installed $2 apps by self-update."
+              echo "::warning::No update list: this release will not reach installed $2 apps by self-update."
               return
             fi
             while read -r name; do
@@ -453,10 +468,14 @@ jobs:
               test -f "desktop/release/$name"
             done < <(sed -nE 's/^ +(- )?url: +//p' "$feed")
           }
-          check_feed latest-mac.yml mac
+          mac_feed="$(find desktop/release -maxdepth 1 -name '*-mac.yml' -exec basename {} \;)"
+          check_feed "${mac_feed:-none}" mac
           check_feed latest.yml Windows
-          if [[ -f desktop/release/latest-mac.yml ]]; then
+          if [[ -n "$mac_feed" ]]; then
             ls desktop/release/*arm64.zip desktop/release/*x64.zip
+          fi
+          if [[ "$mac_feed" == latest-mac.yml ]]; then
+            echo "::warning::latest-mac.yml stays at 1.3.13, so this release will not reach installed mac apps by self-update."
           fi
           if [[ -f desktop/release/latest.yml ]]; then
             ls desktop/release/*[Ss]etup.exe.blockmap
@@ -502,7 +521,8 @@ jobs:
             --include "*.exe" \
             --include "*.zip" \
             --include "*.blockmap" \
-            --include "latest*.yml" \
+            --include "latest.yml" \
+            --include "*-mac.yml" \
             --include "checksums.txt" \
             --include "manifest.json" \
             --include "install-snippets-plus.sh" \
@@ -517,7 +537,10 @@ jobs:
           # them. The second adds the rest and removes the previous version's
           # builds, whose names carry its version. It leaves the fixed names
           # used before that (Activity-Monitor-*) alone: old links still point
-          # there.
+          # there, and so does latest-mac.yml. Mac apps up to 1.3.14 read that
+          # list, and macOS refuses to install anything newer than 1.3.13 over
+          # most of them, because another Apple account signs it since.
+          # Overwriting or deleting that list would break or strand them.
           aws s3 sync desktop/release "s3://${R2_BUCKET}/latest/" \
             --endpoint-url "${R2_ENDPOINT_URL}" \
             --cache-control "public, max-age=120" \
@@ -536,12 +559,14 @@ jobs:
             --include "*.exe" \
             --include "*.zip" \
             --include "*.blockmap" \
-            --include "latest*.yml" \
+            --include "latest.yml" \
+            --include "*-mac.yml" \
             --include "checksums.txt" \
             --include "manifest.json" \
             --include "install-snippets-plus.sh" \
             --include "install-snippets-plus.ps1" \
-            --exclude "Activity-Monitor-*"
+            --exclude "Activity-Monitor-*" \
+            --exclude "latest-mac.yml"
 
           aws s3 cp desktop/release/manifest.json "s3://${R2_BUCKET}/manifest.json" \
             --endpoint-url "${R2_ENDPOINT_URL}" \
@@ -562,7 +587,7 @@ jobs:
             exit 0
           fi
           base="${DOWNLOAD_PUBLIC_BASE_URL%/}"
-          files=$(ls desktop/release | grep -E '\.(dmg|exe|zip|blockmap)$|^latest.*\.yml$|^checksums\.txt$|^manifest\.json$' | sed "s|^|\"${base}/latest/|; s|$|\"|" | paste -sd, -)
+          files=$(ls desktop/release | grep -E '\.(dmg|exe|zip|blockmap)$|^latest\.yml$|-mac\.yml$|^checksums\.txt$|^manifest\.json$' | sed "s|^|\"${base}/latest/|; s|$|\"|" | paste -sd, -)
           curl -fsS -X POST "https://api.cloudflare.com/client/v4/zones/${CLOUDFLARE_ZONE_ID}/purge_cache" \
             -H "Authorization: Bearer ${CLOUDFLARE_PURGE_TOKEN}" \
             -H "Content-Type: application/json" \
