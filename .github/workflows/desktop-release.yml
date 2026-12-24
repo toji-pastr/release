@@ -95,12 +95,9 @@ jobs:
         # native Node addon is packaged. The binary check below fails a build
         # whose executable is not the matrix's architecture.
         include:
-          - os: macos-15
+          - os: macos-15-intel
             arch: arm64
             binary_arch: arm64
-          - os: macos-15-intel
-            arch: x64
-            binary_arch: x86_64
 
     steps:
       - name: Checkout private source
@@ -245,7 +242,7 @@ jobs:
   build-win:
     runs-on: windows-latest
     needs: prepare
-    if: ${{ !inputs.reuse_runs }}
+    if: false
     environment: ${{ needs.prepare.outputs.build_channel }}
 
     steps:
@@ -323,7 +320,7 @@ jobs:
   build-extension:
     runs-on: ubuntu-latest
     needs: prepare
-    if: ${{ !inputs.reuse_runs }}
+    if: false
     environment: ${{ needs.prepare.outputs.build_channel }}
     steps:
       - name: Checkout private source
@@ -373,10 +370,7 @@ jobs:
       - build-mac
       - build-win
     # With reuse_runs the build jobs are skipped, which would skip this one too.
-    if: >-
-      ${{ !cancelled() && needs.prepare.result == 'success'
-      && needs.prepare.outputs.build_channel == 'production'
-      && (inputs.reuse_runs || (needs.build-mac.result == 'success' && needs.build-win.result == 'success')) }}
+    if: false
     environment: production
     permissions:
       contents: read
@@ -617,7 +611,7 @@ jobs:
       - build-win
       - build-extension
       - publish-production
-    if: always() && github.event_name == 'repository_dispatch'
+    if: false
     # Not prepare's output: this also has to report that prepare failed.
     environment: ${{ github.event.action == 'build-desktop-release' && 'production' || 'staging' }}
 
