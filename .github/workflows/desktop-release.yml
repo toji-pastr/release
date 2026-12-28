@@ -74,6 +74,13 @@ jobs:
           bash -n out/install-snippets-plus.sh
           sha256sum out/*
 
+      - name: Keep the three files, for a test before they are published
+        uses: actions/upload-artifact@v7
+        with:
+          name: snippets-plus-installer
+          path: out/
+          retention-days: 7
+
       - name: Upload to latest/
         if: ${{ inputs.publish }}
         env:
