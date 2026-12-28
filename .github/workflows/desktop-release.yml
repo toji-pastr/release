@@ -1,121 +1,40 @@
 name: Desktop Build
 
+# Only on the branch extension-only: builds the VS Code extension's installer
+# and puts its three files under latest/, so a fix to it does not have to wait
+# for a desktop release. It touches no app build, update list or manifest, and
+# deletes nothing. The next desktop release publishes the same three files.
 on:
   workflow_dispatch:
     inputs:
       source_ref:
-        description: "Private source branch/tag to build"
-        required: false
-        default: "staging"
-      build_channel:
-        description: "Build channel"
-        required: false
-        default: "staging"
-        type: choice
-        options:
-          - staging
-          - production
-      reuse_runs:
-        description: "Production only: publish the finished builds of these run ids instead of building"
-        required: false
-        default: ""
-  repository_dispatch:
-    types:
-      - build-desktop-staging
-      - build-desktop-release
+        description: "Private source branch, tag or commit to build the installer from"
+        required: true
+      publish:
+        description: "Upload the files (otherwise only build and check them)"
+        type: boolean
+        default: false
 
 permissions:
-  contents: write
-
-env:
-  RETAIN_PREVIOUS_RELEASES: 5
+  contents: read
 
 concurrency:
-  group: desktop-build-${{ github.event_name }}-${{ github.event_name == 'repository_dispatch' && github.event.action || inputs.build_channel || 'staging' }}
-  cancel-in-progress: ${{ (github.event_name == 'repository_dispatch' && github.event.action == 'build-desktop-staging') || (github.event_name == 'workflow_dispatch' && inputs.build_channel == 'staging') }}
+  group: extension-only
+  cancel-in-progress: false
 
 jobs:
-  prepare:
+  extension:
     runs-on: ubuntu-latest
-    outputs:
-      source_ref: ${{ steps.vars.outputs.source_ref }}
-      build_channel: ${{ steps.vars.outputs.build_channel }}
-      release_tag: ${{ steps.vars.outputs.release_tag }}
-    steps:
-      - name: Resolve build inputs
-        id: vars
-        shell: bash
-        run: |
-          if [[ "${{ github.event_name }}" == "repository_dispatch" ]]; then
-            SOURCE_REF="${{ github.event.client_payload.source_ref }}"
-            if [[ "${{ github.event.action }}" == "build-desktop-release" ]]; then
-              BUILD_CHANNEL="production"
-            else
-              BUILD_CHANNEL="staging"
-            fi
-          else
-            SOURCE_REF="${{ inputs.source_ref }}"
-            BUILD_CHANNEL="${{ inputs.build_channel }}"
-          fi
-
-          echo "source_ref=${SOURCE_REF:-staging}" >> "$GITHUB_OUTPUT"
-          echo "build_channel=${BUILD_CHANNEL:-staging}" >> "$GITHUB_OUTPUT"
-
-          if [[ "${BUILD_CHANNEL:-staging}" == "production" ]]; then
-            RELEASE_TAG="${SOURCE_REF:-}"
-            if [[ -z "${RELEASE_TAG}" ]]; then
-              echo "Production builds require a source_ref tag." >&2
-              exit 1
-            fi
-            if [[ ! "${RELEASE_TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-              echo "Production builds require a semver tag like v1.0.0. Received: ${RELEASE_TAG}" >&2
-              exit 1
-            fi
-            echo "release_tag=${RELEASE_TAG}" >> "$GITHUB_OUTPUT"
-          fi
-
-  build-mac:
-    runs-on: ${{ matrix.os }}
-    needs: prepare
-    if: ${{ !inputs.reuse_runs }}
-    environment: ${{ needs.prepare.outputs.build_channel }}
-    env:
-      DEVELOPER_DIR: /Applications/Xcode_26.2.app/Contents/Developer
-    strategy:
-      fail-fast: false
-      matrix:
-        # One architecture per runner pool. A queued job is cancelled if no
-        # runner takes it within about 15 minutes, and GitHub is often short of
-        # Apple Silicon runners: with both builds on macos-15, the second lost
-        # its place in every finished run on 2026-12-23. The Intel runner is
-        # slower (about 12 minutes against 7) but queues separately.
-        # Either host can build either architecture: dist:mac passes
-        # --arm64/--x64 to electron-builder (from source a2328755), the native
-        # helpers are compiled for both by explicit Swift targets, and no
-        # native Node addon is packaged. The binary check below fails a build
-        # whose executable is not the matrix's architecture.
-        include:
-          - os: macos-15
-            arch: arm64
-            binary_arch: arm64
-          - os: macos-15-intel
-            arch: x64
-            binary_arch: x86_64
-
+    environment: production
     steps:
       - name: Checkout private source
         uses: actions/checkout@v6
         with:
           repository: ${{ secrets.CONTROL_SOURCE_REPOSITORY }}
           token: ${{ secrets.SOURCE_REPO_TOKEN }}
-          ref: ${{ needs.prepare.outputs.source_ref }}
+          ref: ${{ inputs.source_ref }}
           path: source
-
-      # For the scripts here. In its own folder: the source is beside it.
-      - name: Checkout public release repo
-        uses: actions/checkout@v6
-        with:
-          path: release-repo
+          persist-credentials: false
 
       - name: Setup pnpm
         uses: pnpm/action-setup@v6
@@ -131,374 +50,32 @@ jobs:
 
       - name: Install dependencies
         working-directory: source
-        run: pnpm install
+        run: pnpm install --frozen-lockfile
 
-      - name: Verify Apple toolchain
-        run: |
-          xcodebuild -version
-          xcrun swift --version
-
-      - name: Create desktop env
-        working-directory: source/apps/desktop
-        shell: bash
-        env:
-          BUILD_CHANNEL: ${{ needs.prepare.outputs.build_channel }}
-          DESKTOP_API_BASE_URL: ${{ secrets.DESKTOP_API_BASE_URL }}
-          DESKTOP_SUPABASE_URL: ${{ secrets.DESKTOP_SUPABASE_URL }}
-          DESKTOP_SUPABASE_PUBLISHABLE_KEY: ${{ secrets.DESKTOP_SUPABASE_PUBLISHABLE_KEY }}
-          DESKTOP_OAUTH_CLIENT_ID: ${{ secrets.DESKTOP_OAUTH_CLIENT_ID }}
-        run: |
-          set -euo pipefail
-          CONTROL_ORIGIN="${DESKTOP_API_BASE_URL%/}"
-          if [[ ! "${CONTROL_ORIGIN}" =~ ^https://[^/]+$ ]]; then
-            echo "DESKTOP_API_BASE_URL must be an HTTPS origin." >&2
-            exit 1
-          fi
-          CONTROL_WS_ORIGIN="wss://${CONTROL_ORIGIN#https://}"
-
-          cat > ".env.${BUILD_CHANNEL}" <<EOF
-          APP_ENV=${BUILD_CHANNEL}
-          API_BASE_URL=${CONTROL_ORIGIN}
-          AUTH_WEB_BASE_URL=${CONTROL_ORIGIN}
-          REALTIME_WS_URL=${CONTROL_WS_ORIGIN}/ws/voice
-          REMOTE_CONTROL_WS_URL=${CONTROL_WS_ORIGIN}/ws
-          NEXT_PUBLIC_SUPABASE_URL=${DESKTOP_SUPABASE_URL}
-          NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY=${DESKTOP_SUPABASE_PUBLISHABLE_KEY}
-          DESKTOP_OAUTH_CLIENT_ID=${DESKTOP_OAUTH_CLIENT_ID}
-          NODE_ENV=production
-          EOF
-
-      - name: Prepare Apple API key
-        env:
-          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
-          APPLE_API_KEY_ID_RAW: ${{ secrets.APPLE_API_KEY_ID }}
-        run: |
-          APPLE_API_KEY_ID_CLEAN="$(printf '%s' "$APPLE_API_KEY_ID_RAW" | tr -d '\r\n')"
-          APPLE_API_KEY_PATH="$HOME/private_keys/AuthKey_${APPLE_API_KEY_ID_CLEAN}.p8"
-          mkdir -p ~/private_keys
-          printf '%s' "$APPLE_API_KEY" | base64 --decode > "$APPLE_API_KEY_PATH"
-          {
-            echo "APPLE_API_KEY_ID_CLEAN=$APPLE_API_KEY_ID_CLEAN"
-            echo "APPLE_API_KEY_PATH=$APPLE_API_KEY_PATH"
-          } >> "$GITHUB_ENV"
-
-      - name: Build mac app
-        working-directory: source/apps/desktop
-        env:
-          APP_ENV: ${{ needs.prepare.outputs.build_channel }}
-          CSC_LINK: ${{ secrets.CSC_LINK }}
-          CSC_KEY_PASSWORD: ${{ secrets.CSC_KEY_PASSWORD }}
-          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
-        run: |
-          export APPLE_API_KEY="$APPLE_API_KEY_PATH"
-          export APPLE_API_KEY_ID="$APPLE_API_KEY_ID_CLEAN"
-          pnpm run dist:mac -- --${{ matrix.arch }}
-
-      - name: Check the app binary architecture
-        shell: bash
-        run: |
-          set -euo pipefail
-          app="$(find source/apps/desktop/release -maxdepth 2 -name '*.app' -type d | head -n 1)"
-          if [[ -z "$app" ]]; then
-            echo "No packaged .app found under release/." >&2
-            exit 1
-          fi
-          executable="$app/Contents/MacOS/$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$app/Contents/Info.plist")"
-          archs="$(lipo -archs "$executable")"
-          echo "$app: $archs"
-          if [[ "$archs" != "${{ matrix.binary_arch }}" ]]; then
-            echo "Expected ${{ matrix.binary_arch }}, found: $archs" >&2
-            exit 1
-          fi
-
-      # A build that installed apps would refuse must not go out as their update.
-      - name: Check that installed apps accept this one
-        if: ${{ needs.prepare.outputs.build_channel == 'production' }}
-        env:
-          DOWNLOAD_PUBLIC_BASE_URL: ${{ secrets.DOWNLOAD_PUBLIC_BASE_URL }}
-        run: release-repo/scripts/check-mac-update-accepted.sh source/apps/desktop/release "${{ matrix.arch }}"
-
-      # Both mac jobs write the same update list (stable-mac.yml, or
-      # latest-mac.yml from sources up to 1.3.14); the publish job merges the
-      # two, so each is renamed for its arch first.
-      - name: Name mac update info per arch
-        shell: bash
-        run: |
-          set -euo pipefail
-          for info in source/apps/desktop/release/*-mac.yml; do
-            if [[ -f "$info" ]]; then
-              mv "$info" "${info%.yml}-${{ matrix.arch }}.yml"
-            fi
-          done
-
-      - name: Upload mac artifacts
-        uses: actions/upload-artifact@v7
-        with:
-          name: desktop-mac-${{ needs.prepare.outputs.build_channel }}-${{ matrix.arch }}
-          path: |
-            source/apps/desktop/release/*.dmg
-            source/apps/desktop/release/*.zip
-            source/apps/desktop/release/*.zip.blockmap
-            source/apps/desktop/release/*-mac-*.yml
-          if-no-files-found: error
-
-  build-win:
-    runs-on: windows-latest
-    needs: prepare
-    if: ${{ !inputs.reuse_runs }}
-    environment: ${{ needs.prepare.outputs.build_channel }}
-
-    steps:
-      - name: Checkout private source
-        uses: actions/checkout@v6
-        with:
-          repository: ${{ secrets.CONTROL_SOURCE_REPOSITORY }}
-          token: ${{ secrets.SOURCE_REPO_TOKEN }}
-          ref: ${{ needs.prepare.outputs.source_ref }}
-          path: source
-
-      - name: Setup pnpm
-        uses: pnpm/action-setup@v6
-        with:
-          version: 10.33.0
-
-      - name: Setup Node
-        uses: actions/setup-node@v6
-        with:
-          node-version: 24
-          cache: pnpm
-          cache-dependency-path: source/pnpm-lock.yaml
-
-      - name: Install dependencies
-        working-directory: source
-        run: pnpm install
-
-      - name: Create desktop env
-        working-directory: source/apps/desktop
-        shell: pwsh
-        env:
-          BUILD_CHANNEL: ${{ needs.prepare.outputs.build_channel }}
-          DESKTOP_API_BASE_URL: ${{ secrets.DESKTOP_API_BASE_URL }}
-          DESKTOP_SUPABASE_URL: ${{ secrets.DESKTOP_SUPABASE_URL }}
-          DESKTOP_SUPABASE_PUBLISHABLE_KEY: ${{ secrets.DESKTOP_SUPABASE_PUBLISHABLE_KEY }}
-          DESKTOP_OAUTH_CLIENT_ID: ${{ secrets.DESKTOP_OAUTH_CLIENT_ID }}
-        run: |
-          $buildChannel = $env:BUILD_CHANNEL
-          $controlOrigin = $env:DESKTOP_API_BASE_URL.TrimEnd('/')
-          $controlUri = [Uri]$controlOrigin
-          if ($controlUri.Scheme -ne 'https' -or $controlUri.AbsolutePath -ne '/') {
-            throw 'DESKTOP_API_BASE_URL must be an HTTPS origin.'
-          }
-          $controlWsOrigin = "wss://$($controlUri.Authority)"
-
-          $envContent = @"
-          APP_ENV=$buildChannel
-          API_BASE_URL=$controlOrigin
-          AUTH_WEB_BASE_URL=$controlOrigin
-          REALTIME_WS_URL=$controlWsOrigin/ws/voice
-          REMOTE_CONTROL_WS_URL=$controlWsOrigin/ws
-          NEXT_PUBLIC_SUPABASE_URL=$env:DESKTOP_SUPABASE_URL
-          NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY=$env:DESKTOP_SUPABASE_PUBLISHABLE_KEY
-          DESKTOP_OAUTH_CLIENT_ID=$env:DESKTOP_OAUTH_CLIENT_ID
-          NODE_ENV=production
-          "@.Trim()
-          $envContent | Set-Content -Path ".env.$buildChannel" -Encoding ascii
-
-      - name: Build win app
-        working-directory: source/apps/desktop
-        env:
-          APP_ENV: ${{ needs.prepare.outputs.build_channel }}
-        run: pnpm run dist:win
-
-      - name: Upload win artifacts
-        uses: actions/upload-artifact@v7
-        with:
-          name: desktop-win-${{ needs.prepare.outputs.build_channel }}
-          path: |
-            source/apps/desktop/release/*.exe
-            source/apps/desktop/release/*.exe.blockmap
-            source/apps/desktop/release/latest.yml
-          if-no-files-found: error
-
-  build-extension:
-    runs-on: ubuntu-latest
-    needs: prepare
-    if: ${{ !inputs.reuse_runs }}
-    environment: ${{ needs.prepare.outputs.build_channel }}
-    steps:
-      - name: Checkout private source
-        uses: actions/checkout@v6
-        with:
-          repository: ${{ secrets.CONTROL_SOURCE_REPOSITORY }}
-          token: ${{ secrets.SOURCE_REPO_TOKEN }}
-          ref: ${{ needs.prepare.outputs.source_ref }}
-          path: source
-
-      - name: Setup pnpm
-        uses: pnpm/action-setup@v6
-        with:
-          version: 10.33.0
-
-      - name: Setup Node
-        uses: actions/setup-node@v6
-        with:
-          node-version: 24
-          cache: pnpm
-          cache-dependency-path: source/pnpm-lock.yaml
-
-      - name: Install dependencies
-        working-directory: source
-        run: pnpm install
-
-      # The VS Code companion rides the desktop release: the same source ref
-      # builds the app and the extension that reads its state file.
       - name: Build the extension installer
         working-directory: source
         run: pnpm extension:installer
 
-      - name: Upload the extension installer
-        uses: actions/upload-artifact@v7
-        with:
-          name: desktop-extension-${{ needs.prepare.outputs.build_channel }}
-          path: |
-            source/apps/vscode-extension/snippets-plus-*.zip
-            source/apps/vscode-extension/install-snippets-plus.sh
-            source/apps/vscode-extension/install-snippets-plus.ps1
-          if-no-files-found: error
-
-  publish-production:
-    runs-on: ubuntu-latest
-    needs:
-      - prepare
-      - build-mac
-      - build-win
-    # With reuse_runs the build jobs are skipped, which would skip this one too.
-    if: >-
-      ${{ !cancelled() && needs.prepare.result == 'success'
-      && needs.prepare.outputs.build_channel == 'production'
-      && (inputs.reuse_runs || (needs.build-mac.result == 'success' && needs.build-win.result == 'success')) }}
-    environment: production
-    permissions:
-      contents: read
-      actions: read
-
-    steps:
-      - name: Checkout public release repo
-        uses: actions/checkout@v6
-
-      - name: Setup Node
-        uses: actions/setup-node@v6
-        with:
-          node-version: 24
-
-      # GitHub can run out of Mac runners for hours, so the builds of one tag
-      # may finish in different runs (1.3.14 on 2026-12-23). For each build the
-      # first run listed that has it wins.
-      - name: Download the builds of earlier runs
-        if: ${{ inputs.reuse_runs }}
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-          REUSE_RUNS: ${{ inputs.reuse_runs }}
+      - name: Collect and check the three files
         run: |
           set -euo pipefail
-          if [[ ! "$REUSE_RUNS" =~ ^[0-9]+(\ [0-9]+)*$ ]]; then
-            echo "reuse_runs takes run ids separated by single spaces." >&2
+          mkdir out
+          zips=(source/apps/vscode-extension/snippets-plus-*.zip)
+          [[ ${#zips[@]} -eq 1 ]]
+          cp "${zips[0]}" out/snippets-plus-installer.zip
+          cp source/apps/vscode-extension/install-snippets-plus.sh source/apps/vscode-extension/install-snippets-plus.ps1 out/
+          unzip -tq out/snippets-plus-installer.zip
+          unzip -p out/snippets-plus-installer.zip install.ps1 > install.ps1
+          # Windows PowerShell 5.1 cannot run a script with anything but ASCII in it.
+          if LC_ALL=C grep -nP '[^\x00-\x7F]' install.ps1 out/install-snippets-plus.ps1; then
+            echo "The PowerShell scripts are not plain ASCII." >&2
             exit 1
           fi
-          for name in desktop-mac-production-arm64 desktop-mac-production-x64 desktop-win-production desktop-extension-production; do
-            for run in $REUSE_RUNS; do
-              if gh run download "$run" -R "$GITHUB_REPOSITORY" -n "$name" -D desktop/release; then
-                echo "$name from run $run"
-                continue 2
-              fi
-            done
-            echo "None of these runs has $name: $REUSE_RUNS" >&2
-            exit 1
-          done
+          bash -n out/install-snippets-plus.sh
+          sha256sum out/*
 
-      - name: Download build artifacts
-        if: ${{ !inputs.reuse_runs }}
-        uses: actions/download-artifact@v8
-        with:
-          pattern: desktop-*
-          path: desktop/release
-          merge-multiple: true
-
-      - name: Check installers and alias the extension
-        run: node scripts/alias-release.mjs desktop/release
-
-      # Builds of earlier runs are only as right as the ids someone typed.
-      - name: Check the builds are this version
-        if: ${{ inputs.reuse_runs }}
-        shell: bash
-        env:
-          RELEASE_TAG: ${{ needs.prepare.outputs.release_tag }}
-        run: |
-          set -euo pipefail
-          for feed in desktop/release/*-mac-arm64.yml desktop/release/*-mac-x64.yml desktop/release/latest.yml; do
-            version="$(sed -nE 's/^version: *//p' "$feed")"
-            echo "$feed: $version"
-            [[ "v$version" == "$RELEASE_TAG" ]]
-          done
-
-      - name: Merge mac update info
-        run: node scripts/merge-mac-update-info.mjs desktop/release
-
-      - name: Generate checksums
-        run: node scripts/hash-release.mjs desktop/release checksums.txt
-
-      - name: Verify release artifacts
-        shell: bash
-        run: |
-          set -euo pipefail
-          ls -la desktop/release
-          test -f desktop/release/checksums.txt
-          # Self-update feed (sources from 1.2.1 on). An older source ref has
-          # none, which only means its build cannot be updated to. Every file a
-          # feed names has to be published beside it.
-          check_feed() {
-            local feed="desktop/release/$1" name
-            if [[ ! -f "$feed" ]]; then
-              echo "::warning::No update list: this release will not reach installed $2 apps by self-update."
-              return
-            fi
-            while read -r name; do
-              echo "$1 names $name"
-              test -f "desktop/release/$name"
-            done < <(sed -nE 's/^ +(- )?url: +//p' "$feed")
-          }
-          mac_feed="$(find desktop/release -maxdepth 1 -name '*-mac.yml' -exec basename {} \;)"
-          check_feed "${mac_feed:-none}" mac
-          check_feed latest.yml Windows
-          if [[ -n "$mac_feed" ]]; then
-            ls desktop/release/*arm64.zip desktop/release/*x64.zip
-          fi
-          if [[ "$mac_feed" == latest-mac.yml ]]; then
-            echo "::warning::latest-mac.yml stays at 1.3.13, so this release will not reach installed mac apps by self-update."
-          fi
-          if [[ -f desktop/release/latest.yml ]]; then
-            ls desktop/release/*[Ss]etup.exe.blockmap
-          fi
-          if [[ ! -f desktop/release/snippets-plus-installer.zip ]]; then
-            echo "::warning::No snippets-plus-installer.zip: this source predates the extension installer."
-          fi
-          if [[ ! -f desktop/release/install-snippets-plus.sh ]]; then
-            echo "::warning::No install-snippets-plus.sh: this release will not serve the one-line installer."
-          fi
-
-      - name: Build manifest
-        env:
-          DOWNLOAD_PUBLIC_BASE_URL: ${{ secrets.DOWNLOAD_PUBLIC_BASE_URL }}
-        run: |
-          set -euo pipefail
-          node scripts/build-release-manifest.mjs \
-            desktop/release \
-            "${{ needs.prepare.outputs.release_tag }}" \
-            "${DOWNLOAD_PUBLIC_BASE_URL}"
-
-      - name: Upload production release to Cloudflare R2
-        shell: bash
+      - name: Upload to latest/
+        if: ${{ inputs.publish }}
         env:
           AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
           AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
@@ -509,139 +86,26 @@ jobs:
           set -euo pipefail
           : "${R2_BUCKET:?Missing R2_BUCKET secret}"
           : "${R2_ENDPOINT_URL:?Missing R2_ENDPOINT_URL secret}"
-          : "${AWS_ACCESS_KEY_ID:?Missing R2_ACCESS_KEY_ID secret}"
-          : "${AWS_SECRET_ACCESS_KEY:?Missing R2_SECRET_ACCESS_KEY secret}"
+          # The zip first: both scripts download it.
+          for file in snippets-plus-installer.zip install-snippets-plus.sh install-snippets-plus.ps1; do
+            aws s3 cp "out/$file" "s3://${R2_BUCKET}/latest/$file" \
+              --endpoint-url "${R2_ENDPOINT_URL}" \
+              --cache-control "public, max-age=120"
+          done
 
-          aws --version
-
-          aws s3 sync desktop/release "s3://${R2_BUCKET}/${{ needs.prepare.outputs.release_tag }}/" \
-            --endpoint-url "${R2_ENDPOINT_URL}" \
-            --exclude "*" \
-            --include "*.dmg" \
-            --include "*.exe" \
-            --include "*.zip" \
-            --include "*.blockmap" \
-            --include "latest.yml" \
-            --include "*-mac.yml" \
-            --include "checksums.txt" \
-            --include "manifest.json" \
-            --include "install-snippets-plus.sh" \
-            --include "install-snippets-plus.ps1"
-
-          # latest/ is overwritten in place, so it must not be edge-cached for
-          # hours: the v1.1.7 publish served the v1.1.6 dmg from Cloudflare's
-          # cache (max-age=14400) for the rest of the TTL. Versioned prefixes
-          # are immutable and may keep the default.
-          #
-          # Two passes. The first puts the builds up before the feeds that name
-          # them. The second adds the rest and removes the previous version's
-          # builds, whose names carry its version. It leaves the fixed names
-          # used before that (Activity-Monitor-*) alone: old links still point
-          # there, and so does latest-mac.yml. Mac apps up to 1.3.14 read that
-          # list, and macOS refuses to install anything newer than 1.3.13 over
-          # most of them, because another Apple account signs it since.
-          # Overwriting or deleting that list would break or strand them.
-          aws s3 sync desktop/release "s3://${R2_BUCKET}/latest/" \
-            --endpoint-url "${R2_ENDPOINT_URL}" \
-            --cache-control "public, max-age=120" \
-            --exclude "*" \
-            --include "*.dmg" \
-            --include "*.exe" \
-            --include "*.zip" \
-            --include "*.blockmap"
-
-          aws s3 sync desktop/release "s3://${R2_BUCKET}/latest/" \
-            --endpoint-url "${R2_ENDPOINT_URL}" \
-            --delete \
-            --cache-control "public, max-age=120" \
-            --exclude "*" \
-            --include "*.dmg" \
-            --include "*.exe" \
-            --include "*.zip" \
-            --include "*.blockmap" \
-            --include "latest.yml" \
-            --include "*-mac.yml" \
-            --include "checksums.txt" \
-            --include "manifest.json" \
-            --include "install-snippets-plus.sh" \
-            --include "install-snippets-plus.ps1" \
-            --exclude "Activity-Monitor-*" \
-            --exclude "latest-mac.yml"
-
-          aws s3 cp desktop/release/manifest.json "s3://${R2_BUCKET}/manifest.json" \
-            --endpoint-url "${R2_ENDPOINT_URL}" \
-            --cache-control "public, max-age=120"
-
-      # Optional: runs only when both secrets exist (the `secrets` context is
-      # not available in a step `if`, so the script checks them itself).
-      - name: Purge Cloudflare cache for latest/
-        shell: bash
+      - name: Check what a user downloads
+        if: ${{ inputs.publish }}
         env:
-          CLOUDFLARE_ZONE_ID: ${{ secrets.CLOUDFLARE_ZONE_ID }}
-          CLOUDFLARE_PURGE_TOKEN: ${{ secrets.CLOUDFLARE_PURGE_TOKEN }}
           DOWNLOAD_PUBLIC_BASE_URL: ${{ secrets.DOWNLOAD_PUBLIC_BASE_URL }}
         run: |
           set -euo pipefail
-          if [[ -z "${CLOUDFLARE_ZONE_ID:-}" || -z "${CLOUDFLARE_PURGE_TOKEN:-}" ]]; then
-            echo "No Cloudflare purge credentials configured; relying on the short latest/ TTL."
-            exit 0
-          fi
-          base="${DOWNLOAD_PUBLIC_BASE_URL%/}"
-          files=$(ls desktop/release | grep -E '\.(dmg|exe|zip|blockmap)$|^latest\.yml$|-mac\.yml$|^checksums\.txt$|^manifest\.json$' | sed "s|^|\"${base}/latest/|; s|$|\"|" | paste -sd, -)
-          curl -fsS -X POST "https://api.cloudflare.com/client/v4/zones/${CLOUDFLARE_ZONE_ID}/purge_cache" \
-            -H "Authorization: Bearer ${CLOUDFLARE_PURGE_TOKEN}" \
-            -H "Content-Type: application/json" \
-            --data "{\"files\":[${files},\"${base}/manifest.json\"]}" | head -c 300
-          echo
-
-      - name: Prune old Cloudflare R2 releases
-        shell: bash
-        env:
-          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
-          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
-          AWS_REGION: auto
-          R2_BUCKET: ${{ secrets.R2_BUCKET }}
-          R2_ENDPOINT_URL: ${{ secrets.R2_ENDPOINT_URL }}
-        run: |
-          set -euo pipefail
-          node scripts/prune-release-prefixes.mjs desktop/release/manifest.json
-
-  # Shows the result on the source commit, which waits as "Desktop build:
-  # pending" from the moment the build was asked for. Also runs when a part
-  # failed or a newer build replaced this one.
-  report:
-    runs-on: ubuntu-latest
-    needs:
-      - prepare
-      - build-mac
-      - build-win
-      - build-extension
-      - publish-production
-    if: always() && github.event_name == 'repository_dispatch'
-    # Not prepare's output: this also has to report that prepare failed.
-    environment: ${{ github.event.action == 'build-desktop-release' && 'production' || 'staging' }}
-
-    steps:
-      - name: Report the result on the source commit
-        env:
-          GH_TOKEN: ${{ secrets.SOURCE_REPO_TOKEN }}
-          REPOSITORY: ${{ secrets.CONTROL_SOURCE_REPOSITORY }}
-          SOURCE_REF: ${{ github.event.client_payload.source_ref }}
-          NEEDS: ${{ toJSON(needs) }}
-          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-        run: |
-          set -euo pipefail
-          failed="$(jq -r '[to_entries[] | select(.value.result == "failure") | .key] | join(", ")' <<< "$NEEDS")"
-          cancelled="$(jq -r '[to_entries[] | select(.value.result == "cancelled") | .key] | join(", ")' <<< "$NEEDS")"
-          if [[ -n "$failed" ]]; then
-            state=failure; description="Failed: ${failed}"
-          elif [[ -n "$cancelled" ]]; then
-            state=error; description="Cancelled, or replaced by a newer build"
-          else
-            state=success; description="Built for Mac and Windows"
-          fi
-          sha="$(gh api "repos/${REPOSITORY}/commits/${SOURCE_REF}" --jq .sha)"
-          gh api "repos/${REPOSITORY}/statuses/${sha}" \
-            -f state="$state" -f context="Desktop build" \
-            -f description="$description" -f target_url="$RUN_URL" > /dev/null
-          echo "Reported ${state}: ${description}"
+          # latest/ may be served from a cache for up to 2 minutes.
+          for file in snippets-plus-installer.zip install-snippets-plus.sh install-snippets-plus.ps1; do
+            for attempt in $(seq 1 10); do
+              curl -fsSL "${DOWNLOAD_PUBLIC_BASE_URL%/}/latest/$file" -o "live-$file"
+              cmp -s "out/$file" "live-$file" && { echo "$file is live"; continue 2; }
+              sleep 20
+            done
+            echo "$file is still the old one" >&2
+            exit 1
+          done
