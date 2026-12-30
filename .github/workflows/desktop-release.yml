@@ -75,7 +75,13 @@ jobs:
           fi
 
   build-mac:
-    runs-on: ${{ matrix.os }}
+    # Intel Macs for both apps. GitHub drops a job that gets no machine within 15
+    # minutes: from 2026-12-23 to 12-30 that was 28 of 59 jobs on its Apple
+    # silicon Macs and 6 of 54 on these. Either one builds either app: dist:mac
+    # passes --arm64/--x64 to electron-builder (from source a2328755), the native
+    # helpers are compiled for both by explicit Swift targets, and no native Node
+    # addon is packaged.
+    runs-on: macos-15-intel
     needs: prepare
     if: ${{ !inputs.reuse_runs }}
     environment: ${{ needs.prepare.outputs.build_channel }}
@@ -84,22 +90,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # One architecture per runner pool. A queued job is cancelled if no
-        # runner takes it within about 15 minutes, and GitHub is often short of
-        # Apple Silicon runners: with both builds on macos-15, the second lost
-        # its place in every finished run on 2026-12-23. The Intel runner is
-        # slower (about 12 minutes against 7) but queues separately.
-        # Either host can build either architecture: dist:mac passes
-        # --arm64/--x64 to electron-builder (from source a2328755), the native
-        # helpers are compiled for both by explicit Swift targets, and no
-        # native Node addon is packaged. The binary check below fails a build
-        # whose executable is not the matrix's architecture.
+        # The binary check below fails a build whose executable is not binary_arch.
         include:
-          - os: macos-15
-            arch: arm64
+          - arch: arm64
             binary_arch: arm64
-          - os: macos-15-intel
-            arch: x64
+          - arch: x64
             binary_arch: x86_64
 
     steps:
