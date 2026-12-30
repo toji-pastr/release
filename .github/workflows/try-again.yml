@@ -1,0 +1,41 @@
+# Starts the failed jobs of a Desktop Build once more and keeps what it finished.
+# The build asks for this in its last step: GitHub only restarts a run that has
+# ended, so it cannot do it itself.
+name: Try again
+
+run-name: Try build ${{ inputs.run }} again
+
+on:
+  workflow_dispatch:
+    inputs:
+      run:
+        description: "Id of the Desktop Build run"
+        required: true
+
+permissions:
+  actions: write
+
+jobs:
+  try-again:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Start the failed jobs again
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN: ${{ inputs.run }}
+        run: |
+          set -euo pipefail
+          build() { gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${RUN}" --jq "$1"; }
+          until [[ "$(build .status)" == completed ]]; do sleep 5; done
+
+          # Restarting an older build would stop a newer staging one, and would
+          # publish an older app over a newer release.
+          newer="$(TITLE="$(build .display_title)" NUMBER="$(build .run_number)" \
+            gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/desktop-release.yml/runs?event=$(build .event)&per_page=50" \
+            --jq '[.workflow_runs[] | select(.display_title == env.TITLE and .run_number > (env.NUMBER | tonumber))] | length')"
+          if (( newer > 0 )); then
+            echo "::notice::A newer build of the same kind exists, so this one is left as it is."
+            exit 0
+          fi
+          gh run rerun "$RUN" --repo "$GITHUB_REPOSITORY" --failed

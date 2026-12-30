@@ -80,7 +80,7 @@ jobs:
     # silicon Macs and 6 of 54 on these. Either one builds either app: dist:mac
     # passes --arm64/--x64 to electron-builder (from source a2328755), the native
     # helpers are compiled for both by explicit Swift targets, and no native Node
-    # addon is packaged.
+    # addon is packaged. A dropped job is started again by the report job.
     runs-on: macos-15-intel
     needs: prepare
     if: ${{ !inputs.reuse_runs }}
@@ -367,11 +367,12 @@ jobs:
       - prepare
       - build-mac
       - build-win
+      - build-extension
     # With reuse_runs the build jobs are skipped, which would skip this one too.
     if: >-
       ${{ !cancelled() && needs.prepare.result == 'success'
       && needs.prepare.outputs.build_channel == 'production'
-      && (inputs.reuse_runs || (needs.build-mac.result == 'success' && needs.build-win.result == 'success')) }}
+      && (inputs.reuse_runs || (needs.build-mac.result == 'success' && needs.build-win.result == 'success' && needs.build-extension.result == 'success')) }}
     environment: production
     permissions:
       contents: read
@@ -601,9 +602,11 @@ jobs:
           set -euo pipefail
           node scripts/prune-release-prefixes.mjs desktop/release/manifest.json
 
-  # Shows the result on the source commit, which waits as "Desktop build:
-  # pending" from the moment the build was asked for. Also runs when a part
-  # failed or a newer build replaced this one.
+  # The last word on a build. What fails for a passing reason (GitHub had no
+  # machine, an upload broke off) is started again from here, so a release
+  # finishes without anybody watching it. Then the result goes on the source
+  # commit, which waits as "Desktop build: pending" from the moment the build
+  # was asked for. Also runs when a newer build replaced this one.
   report:
     runs-on: ubuntu-latest
     needs:
@@ -612,31 +615,64 @@ jobs:
       - build-win
       - build-extension
       - publish-production
-    if: always() && github.event_name == 'repository_dispatch'
+    if: always()
     # Not prepare's output: this also has to report that prepare failed.
-    environment: ${{ github.event.action == 'build-desktop-release' && 'production' || 'staging' }}
+    environment: ${{ (github.event.action == 'build-desktop-release' || inputs.build_channel == 'production') && 'production' || 'staging' }}
+    permissions:
+      actions: write
 
     steps:
-      - name: Report the result on the source commit
+      - name: Start what failed again
+        id: result
         env:
+          GH_TOKEN: ${{ github.token }}
+          NEEDS: ${{ toJSON(needs) }}
+        run: |
+          set -euo pipefail
+          jobs_that() {
+            jq -r --arg result "$1" '[to_entries[] | select(.value.result == $result) | .key] | join(", ")' <<< "$NEEDS"
+          }
+          failed="$(jobs_that failure)"
+          cancelled="$(jobs_that cancelled)"
+          # What GitHub calls a job it found no machine for.
+          dropped="$(jobs_that abandoned)"
+
+          attempts=1
+          if [[ -n "$failed" ]]; then
+            state=failure; description="Failed: ${failed}"; attempts=3
+          elif [[ -n "$cancelled" ]]; then
+            state=error; description="Cancelled, or replaced by a newer build"
+          elif [[ -n "$dropped" ]]; then
+            # Each attempt waits 15 minutes, so this is about two hours.
+            state=error; description="GitHub had no machine for ${dropped}"; attempts=8
+          elif jq -e 'all(.[]; .result == "success" or .result == "skipped")' <<< "$NEEDS" > /dev/null; then
+            state=success; description="Built for Mac and Windows"
+          else
+            state=error; description="Ended in a way this step does not know"
+          fi
+
+          if [[ -z "$cancelled" ]] && (( GITHUB_RUN_ATTEMPT < attempts )) &&
+            gh workflow run try-again.yml --repo "$GITHUB_REPOSITORY" --ref "$GITHUB_REF_NAME" -f run="$GITHUB_RUN_ID"; then
+            state=pending; description="${description}. Trying again ($((GITHUB_RUN_ATTEMPT + 1)) of ${attempts})"
+          fi
+          echo "${state}: ${description}"
+          { echo "state=${state}"; echo "description=${description}"; } >> "$GITHUB_OUTPUT"
+
+      - name: Report the result on the source commit
+        if: github.event_name == 'repository_dispatch'
+        # The apps are built whether or not this can say so.
+        continue-on-error: true
+        env:
+          # Needs "Commit statuses: Read and write" on the source repository.
           GH_TOKEN: ${{ secrets.SOURCE_REPO_TOKEN }}
           REPOSITORY: ${{ secrets.CONTROL_SOURCE_REPOSITORY }}
           SOURCE_REF: ${{ github.event.client_payload.source_ref }}
-          NEEDS: ${{ toJSON(needs) }}
+          STATE: ${{ steps.result.outputs.state }}
+          DESCRIPTION: ${{ steps.result.outputs.description }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           set -euo pipefail
-          failed="$(jq -r '[to_entries[] | select(.value.result == "failure") | .key] | join(", ")' <<< "$NEEDS")"
-          cancelled="$(jq -r '[to_entries[] | select(.value.result == "cancelled") | .key] | join(", ")' <<< "$NEEDS")"
-          if [[ -n "$failed" ]]; then
-            state=failure; description="Failed: ${failed}"
-          elif [[ -n "$cancelled" ]]; then
-            state=error; description="Cancelled, or replaced by a newer build"
-          else
-            state=success; description="Built for Mac and Windows"
-          fi
           sha="$(gh api "repos/${REPOSITORY}/commits/${SOURCE_REF}" --jq .sha)"
           gh api "repos/${REPOSITORY}/statuses/${sha}" \
-            -f state="$state" -f context="Desktop build" \
-            -f description="$description" -f target_url="$RUN_URL" > /dev/null
-          echo "Reported ${state}: ${description}"
+            -f state="$STATE" -f context="Desktop build" \
+            -f description="$DESCRIPTION" -f target_url="$RUN_URL" > /dev/null
